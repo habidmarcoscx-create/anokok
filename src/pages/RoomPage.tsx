@@ -94,6 +94,7 @@ export function RoomPage({
   const [includeEvidence, setIncludeEvidence] = useState(true);
   const [reportSending, setReportSending] = useState(false);
   const [reportSent, setReportSent] = useState(false);
+  const [uploadingFile, setUploadingFile] = useState(false);
 
   const encKeyRef = useRef<CryptoKey | null>(null);
   const authVerifierRef = useRef<string>("");
@@ -101,7 +102,6 @@ export function RoomPage({
   const clientIdRef = useRef<string>(crypto.randomUUID());
   const ownMsgIdsRef = useRef<Set<string>>(new Set());
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const typingTimerRef = useRef<number | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const pingTimerRef = useRef<number | null>(null);
@@ -413,32 +413,62 @@ export function RoomPage({
     );
   }
 
+  async function waitForWsOpen(timeoutMs = 5000): Promise<WebSocket | null> {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      return wsRef.current;
+    }
+    if (encKeyRef.current && authVerifierRef.current && (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED)) {
+      connectWebSocket(encKeyRef.current, authVerifierRef.current, nicknameRef.current);
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        return wsRef.current;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return null;
+  }
+
   async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    if (file.size > 1.5 * 1024 * 1024) {
-      alert("El archivo supera el límite de 1.5 MB.");
+
+    if (!file.type.startsWith("image/") && file.size > 4 * 1024 * 1024) {
+      alert("El archivo supera el límite de 4 MB.");
       return;
     }
 
     const key = encKeyRef.current;
-    const ws = wsRef.current;
-    if (!key || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!key) return;
 
-    const encFile = await encryptFilePayload(key, file);
-    const encSender = await encryptText(key, nickname);
+    setUploadingFile(true);
+    try {
+      const ws = await waitForWsOpen(6000);
+      if (!ws) {
+        alert("La sala se estaba reconectando. Intenta adjuntar de nuevo.");
+        return;
+      }
 
-    ws.send(
-      JSON.stringify({
-        type: "message",
-        msgType: "file",
-        ciphertext: encFile.ciphertext,
-        iv: encFile.iv,
-        senderCipher: encSender.ciphertext,
-        senderIv: encSender.iv,
-      })
-    );
+      const encFile = await encryptFilePayload(key, file);
+      const encSender = await encryptText(key, nickname);
+
+      ws.send(
+        JSON.stringify({
+          type: "message",
+          msgType: "file",
+          ciphertext: encFile.ciphertext,
+          iv: encFile.iv,
+          senderCipher: encSender.ciphertext,
+          senderIv: encSender.iv,
+        })
+      );
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "No se pudo enviar el archivo.");
+    } finally {
+      setUploadingFile(false);
+    }
   }
 
   function handleDraftChange(val: string) {
@@ -777,22 +807,24 @@ export function RoomPage({
         onSubmit={handleSendText}
         className="flex items-center gap-2 border-t border-[var(--border)] bg-[var(--surface-elevated)] p-3"
       >
-        <input
-          ref={fileInputRef}
-          type="file"
-          className="hidden"
-          onChange={handleFileSelect}
-        />
-        <Button
-          type="button"
-          variant="ghost"
-          size="md"
-          title="Adjuntar archivo o imagen cifrada (máx. 1.5 MB)"
-          onClick={() => fileInputRef.current?.click()}
-          className="px-2.5"
+        <label
+          title="Adjuntar imagen o archivo cifrado"
+          className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] text-[var(--text-muted)] transition hover:bg-[var(--surface)] hover:text-[var(--text)] cursor-pointer ${
+            uploadingFile ? "opacity-50 pointer-events-none" : ""
+          }`}
         >
-          <Paperclip className="h-4 w-4" />
-        </Button>
+          <input
+            type="file"
+            className="sr-only"
+            disabled={uploadingFile}
+            onChange={handleFileSelect}
+          />
+          {uploadingFile ? (
+            <span className="h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
+          ) : (
+            <Paperclip className="h-4 w-4" />
+          )}
+        </label>
         <input
           type="text"
           value={draft}

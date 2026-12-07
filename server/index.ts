@@ -14,7 +14,7 @@ export function createApp(dbPath?: string) {
   const db = new ChatDatabase(dbPath);
   const app = express();
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: "/ws" });
+  const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 8 * 1024 * 1024 });
 
   app.disable("x-powered-by");
   app.set("trust proxy", true);

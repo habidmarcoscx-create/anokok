@@ -122,15 +122,62 @@ export interface EncryptedFilePayload {
   dataB64: string;
 }
 
+export async function compressImageIfNeeded(file: File): Promise<File> {
+  if (!file.type.startsWith("image/") || file.type === "image/gif" || file.size <= 700 * 1024) {
+    return file;
+  }
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const image = new Image();
+      image.onload = () => {
+        URL.revokeObjectURL(url);
+        resolve(image);
+      };
+      image.onerror = (err) => {
+        URL.revokeObjectURL(url);
+        reject(err);
+      };
+      image.src = url;
+    });
+
+    const maxDim = 1600;
+    let { width, height } = img;
+    if (width > maxDim || height > maxDim) {
+      const ratio = Math.min(maxDim / width, maxDim / height);
+      width = Math.round(width * ratio);
+      height = Math.round(height * ratio);
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return file;
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.82)
+    );
+    if (!blob || blob.size >= file.size) return file;
+
+    const newName = file.name.replace(/\.[^.]+$/, "") + ".jpg";
+    return new File([blob], newName, { type: "image/jpeg" });
+  } catch {
+    return file;
+  }
+}
+
 export async function encryptFilePayload(
   key: CryptoKey,
   file: File
 ): Promise<{ ciphertext: string; iv: string }> {
-  const buffer = new Uint8Array(await file.arrayBuffer());
+  const prepared = await compressImageIfNeeded(file);
+  const buffer = new Uint8Array(await prepared.arrayBuffer());
   const payload: EncryptedFilePayload = {
-    name: file.name,
-    mime: file.type || "application/octet-stream",
-    size: file.size,
+    name: prepared.name,
+    mime: prepared.type || "application/octet-stream",
+    size: prepared.size,
     dataB64: toBase64Url(buffer),
   };
   return encryptText(key, JSON.stringify(payload));
