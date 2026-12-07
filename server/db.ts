@@ -355,6 +355,13 @@ export class ChatDatabase {
     return safeEqualHex(room.auth_verifier_hash, sha256Hex(authVerifier));
   }
 
+  getMessagesSince(id: string, authVerifier: string, sinceMs = 0): MessageRow[] | null {
+    if (!this.verifyRoomAuth(id, authVerifier)) return null;
+    return this.db
+      .prepare("SELECT * FROM messages WHERE room_id = ? AND created_at > ? ORDER BY created_at ASC")
+      .all(id, sinceMs) as unknown as MessageRow[];
+  }
+
   addMessage(input: {
     id: string;
     roomId: string;

@@ -280,6 +280,22 @@ export function createApp(dbPath?: string) {
     res.json(result);
   });
 
+  app.post("/api/rooms/:id/sync", (req, res) => {
+    const roomId = req.params.id;
+    const authVerifier = typeof req.body?.authVerifier === "string" ? req.body.authVerifier : "";
+    const since = Number(req.body?.since) || 0;
+    if (!authVerifier) {
+      res.status(400).json({ error: "Falta el verificador." });
+      return;
+    }
+    const messages = db.getMessagesSince(roomId, authVerifier, since);
+    if (!messages) {
+      res.status(404).json({ error: "Sala expirada o no autorizada." });
+      return;
+    }
+    res.json({ messages });
+  });
+
   app.post("/api/rooms/:id/report", (req, res) => {
     const ip = getClientIp(req);
     const roomId = req.params.id;
@@ -443,6 +459,11 @@ export function createApp(dbPath?: string) {
             ws.close(4003, "Invalid auth");
           }
         }
+        return;
+      }
+
+      if (msg.type === "ping") {
+        ws.send(JSON.stringify({ type: "pong" }));
         return;
       }
 

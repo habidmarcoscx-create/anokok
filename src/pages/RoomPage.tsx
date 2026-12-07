@@ -103,6 +103,13 @@ export function RoomPage({
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const typingTimerRef = useRef<number | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const pingTimerRef = useRef<number | null>(null);
+  const shouldReconnectRef = useRef<boolean>(false);
+  const reconnectAttemptRef = useRef<number>(0);
+  const lastMsgTsRef = useRef<number>(0);
+  const nicknameRef = useRef<string>(nickname);
+  nicknameRef.current = nickname;
 
   const creatorToken = useMemo(
     () => sessionStorage.getItem(`creator:${roomId}`) || "",
@@ -143,9 +150,40 @@ export function RoomPage({
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, peerTyping]);
 
-  // Cleanup WebSocket on unmount
+  // Cleanup WebSocket & reconnect listeners on unmount
   useEffect(() => {
+    const handleWake = () => {
+      if (
+        document.visibilityState === "visible" &&
+        shouldReconnectRef.current &&
+        encKeyRef.current &&
+        authVerifierRef.current &&
+        (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED)
+      ) {
+        reconnectAttemptRef.current = 0;
+        connectWebSocket(encKeyRef.current, authVerifierRef.current, nicknameRef.current);
+      }
+    };
+    const handleOnline = () => {
+      if (
+        shouldReconnectRef.current &&
+        encKeyRef.current &&
+        authVerifierRef.current &&
+        (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED)
+      ) {
+        reconnectAttemptRef.current = 0;
+        connectWebSocket(encKeyRef.current, authVerifierRef.current, nicknameRef.current);
+      }
+    };
+    document.addEventListener("visibilitychange", handleWake);
+    window.addEventListener("online", handleOnline);
+
     return () => {
+      shouldReconnectRef.current = false;
+      if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
+      if (pingTimerRef.current) window.clearInterval(pingTimerRef.current);
+      document.removeEventListener("visibilitychange", handleWake);
+      window.removeEventListener("online", handleOnline);
       wsRef.current?.close();
     };
   }, []);
@@ -189,7 +227,50 @@ export function RoomPage({
     };
   }
 
+  async function syncMissedMessages(key: CryptoKey, authVerifier: string, currentNick: string) {
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ authVerifier, since: lastMsgTsRef.current }),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.messages) && data.messages.length > 0) {
+        const decrypted = await Promise.all(
+          data.messages.map((m: EncryptedMessageRow) => decryptRow(key, m, currentNick))
+        );
+        setMessages((prev) => {
+          const existing = new Set(prev.map((p) => p.id));
+          const added = decrypted.filter((d) => !existing.has(d.id));
+          if (added.length === 0) return prev;
+          lastMsgTsRef.current = Math.max(
+            lastMsgTsRef.current,
+            ...added.map((a) => a.createdAt)
+          );
+          return [...prev, ...added];
+        });
+      }
+    } catch {
+      // Ignore transient sync error
+    }
+  }
+
   function connectWebSocket(key: CryptoKey, authVerifier: string, currentNick: string) {
+    if (reconnectTimerRef.current) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (pingTimerRef.current) {
+      window.clearInterval(pingTimerRef.current);
+      pingTimerRef.current = null;
+    }
+    if (wsRef.current && wsRef.current.readyState !== WebSocket.CLOSED) {
+      wsRef.current.onclose = null;
+      wsRef.current.close();
+    }
+
+    shouldReconnectRef.current = true;
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${window.location.host}/ws?roomId=${encodeURIComponent(roomId)}`);
     wsRef.current = ws;
@@ -203,6 +284,14 @@ export function RoomPage({
         const data = JSON.parse(event.data);
         if (data.type === "authed") {
           setWsConnected(true);
+          reconnectAttemptRef.current = 0;
+          syncMissedMessages(key, authVerifier, currentNick);
+          if (pingTimerRef.current) window.clearInterval(pingTimerRef.current);
+          pingTimerRef.current = window.setInterval(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: "ping" }));
+            }
+          }, 25_000);
         } else if (data.type === "presence") {
           setOnlineCount(Number(data.onlineCount) || 1);
         } else if (data.type === "typing") {
@@ -211,11 +300,13 @@ export function RoomPage({
           }
         } else if (data.type === "message" && data.message) {
           const dec = await decryptRow(key, data.message, currentNick);
+          lastMsgTsRef.current = Math.max(lastMsgTsRef.current, dec.createdAt);
           setMessages((prev) =>
             prev.some((m) => m.id === dec.id) ? prev : [...prev, dec]
           );
           setPeerTyping(false);
         } else if (data.type === "burned") {
+          shouldReconnectRef.current = false;
           setBurnedReason(data.reason || "La sala fue destruida.");
           setPhase("expired");
           ws.close();
@@ -225,8 +316,23 @@ export function RoomPage({
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       setWsConnected(false);
+      if (pingTimerRef.current) {
+        window.clearInterval(pingTimerRef.current);
+        pingTimerRef.current = null;
+      }
+      // 4000 = burned/expired, 4003 = banned/invalid auth -> do not reconnect
+      if (!shouldReconnectRef.current || ev.code === 4000 || ev.code === 4003) {
+        return;
+      }
+      const delay = Math.min(1000 * Math.pow(2, reconnectAttemptRef.current), 8000);
+      reconnectAttemptRef.current += 1;
+      reconnectTimerRef.current = window.setTimeout(() => {
+        if (shouldReconnectRef.current && encKeyRef.current && authVerifierRef.current) {
+          connectWebSocket(encKeyRef.current, authVerifierRef.current, nicknameRef.current);
+        }
+      }, delay);
     };
   }
 
@@ -264,6 +370,9 @@ export function RoomPage({
       const decrypted = await Promise.all(
         res.messages.map((m) => decryptRow(encryptionKey, m, nick))
       );
+      if (decrypted.length > 0) {
+        lastMsgTsRef.current = Math.max(...decrypted.map((d) => d.createdAt));
+      }
       setMessages(decrypted);
 
       if (res.room.kind === "secret") {
