@@ -47,6 +47,24 @@ export interface DailyStatRow {
   messages_sent: number;
 }
 
+export interface ReportRow {
+  id: string;
+  room_id: string;
+  reason: string;
+  evidence_json: string | null;
+  reporter_ip: string | null;
+  room_ips_json: string | null;
+  status: "open" | "resolved";
+  created_at: number;
+}
+
+export interface BannedIpRow {
+  ip: string;
+  reason: string;
+  expires_at: number | null;
+  created_at: number;
+}
+
 export function sha256Hex(value: string): string {
   return crypto.createHash("sha256").update(value, "utf8").digest("hex");
 }
@@ -116,6 +134,24 @@ export class ChatDatabase {
         secrets_created INTEGER NOT NULL DEFAULT 0,
         rooms_unlocked INTEGER NOT NULL DEFAULT 0,
         messages_sent INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS reports (
+        id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        evidence_json TEXT,
+        reporter_ip TEXT,
+        room_ips_json TEXT,
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved')),
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS banned_ips (
+        ip TEXT PRIMARY KEY,
+        reason TEXT NOT NULL,
+        expires_at INTEGER,
+        created_at INTEGER NOT NULL
       );
     `);
   }
@@ -453,6 +489,79 @@ export class ChatDatabase {
       .get() as Omit<DailyStatRow, "day">;
 
     return { today: todayRow, totals, daily };
+  }
+
+  isIpBanned(ip: string): boolean {
+    if (!ip) return false;
+    const row = this.db
+      .prepare("SELECT ip, expires_at FROM banned_ips WHERE ip = ?")
+      .get(ip) as Pick<BannedIpRow, "ip" | "expires_at"> | undefined;
+    if (!row) return false;
+    if (row.expires_at !== null && row.expires_at <= Date.now()) {
+      this.db.prepare("DELETE FROM banned_ips WHERE ip = ?").run(ip);
+      return false;
+    }
+    return true;
+  }
+
+  banIp(ip: string, reason: string, hours?: number | null): void {
+    const now = Date.now();
+    const expiresAt = hours && hours > 0 ? now + hours * 3600_000 : null;
+    this.db
+      .prepare(
+        `INSERT INTO banned_ips (ip, reason, expires_at, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(ip) DO UPDATE SET reason = excluded.reason, expires_at = excluded.expires_at, created_at = excluded.created_at`
+      )
+      .run(ip, reason, expiresAt, now);
+  }
+
+  unbanIp(ip: string): void {
+    this.db.prepare("DELETE FROM banned_ips WHERE ip = ?").run(ip);
+  }
+
+  listBannedIps(): BannedIpRow[] {
+    const now = Date.now();
+    this.db
+      .prepare("DELETE FROM banned_ips WHERE expires_at IS NOT NULL AND expires_at <= ?")
+      .run(now);
+    return this.db
+      .prepare("SELECT * FROM banned_ips ORDER BY created_at DESC")
+      .all() as unknown as BannedIpRow[];
+  }
+
+  createReport(input: {
+    id: string;
+    roomId: string;
+    reason: string;
+    evidenceJson: string | null;
+    reporterIp: string;
+    roomIps: string[];
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO reports (id, room_id, reason, evidence_json, reporter_ip, room_ips_json, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'open', ?)`
+      )
+      .run(
+        input.id,
+        input.roomId,
+        input.reason,
+        input.evidenceJson,
+        input.reporterIp,
+        JSON.stringify(input.roomIps),
+        Date.now()
+      );
+  }
+
+  listReports(): ReportRow[] {
+    return this.db
+      .prepare("SELECT * FROM reports ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC LIMIT 100")
+      .all() as unknown as ReportRow[];
+  }
+
+  resolveReport(id: string): void {
+    this.db.prepare("UPDATE reports SET status = 'resolved' WHERE id = ?").run(id);
   }
 
   close(): void {

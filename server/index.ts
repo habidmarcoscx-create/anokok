@@ -17,7 +17,29 @@ export function createApp(dbPath?: string) {
   const wss = new WebSocketServer({ server, path: "/ws" });
 
   app.disable("x-powered-by");
+  app.set("trust proxy", true);
   app.use(express.json({ limit: "3mb" }));
+
+  function getClientIp(req: { ip?: string; headers?: http.IncomingHttpHeaders; socket?: { remoteAddress?: string } }): string {
+    const fwd = req.headers?.["x-forwarded-for"];
+    if (typeof fwd === "string" && fwd.trim()) {
+      return fwd.split(",")[0].trim();
+    }
+    return req.ip || req.socket?.remoteAddress || "unknown";
+  }
+
+  function checkAdminAuth(req: express.Request, res: express.Response): boolean {
+    const adminKey = process.env.ADMIN_KEY || "";
+    if (!adminKey) return true;
+    const provided = req.header("x-admin-key") || "";
+    const a = Buffer.from(adminKey, "utf8");
+    const b = Buffer.from(provided, "utf8");
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(401).json({ error: "Clave de administrador incorrecta o faltante.", keyRequired: true });
+      return false;
+    }
+    return true;
+  }
 
   // Privacy & security headers
   app.use((_req, res, next) => {
@@ -60,6 +82,24 @@ export function createApp(dbPath?: string) {
 
   // Room -> Set of authenticated WebSockets
   const roomClients = new Map<string, Set<WebSocket>>();
+  // Room -> Set of recent client IPs (for admin abuse moderation only)
+  const roomIps = new Map<string, Set<string>>();
+
+  function trackRoomIp(roomId: string, ip: string) {
+    if (!roomIps.has(roomId)) roomIps.set(roomId, new Set());
+    const set = roomIps.get(roomId)!;
+    if (set.size < 50) set.add(ip);
+  }
+
+  // Enforce IP ban on room & WS endpoints
+  app.use("/api/rooms", (req, res, next) => {
+    const ip = getClientIp(req);
+    if (db.isIpBanned(ip)) {
+      res.status(403).json({ error: "Tu acceso ha sido bloqueado por moderación." });
+      return;
+    }
+    next();
+  });
 
   function broadcastToRoom(roomId: string, payload: unknown, exclude?: WebSocket) {
     const clients = roomClients.get(roomId);
@@ -96,16 +136,8 @@ export function createApp(dbPath?: string) {
   });
 
   app.get("/api/stats", (req, res) => {
+    if (!checkAdminAuth(req, res)) return;
     const adminKey = process.env.ADMIN_KEY || "";
-    if (adminKey) {
-      const provided = req.header("x-admin-key") || "";
-      const a = Buffer.from(adminKey, "utf8");
-      const b = Buffer.from(provided, "utf8");
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        res.status(401).json({ error: "Clave de administrador incorrecta o faltante.", keyRequired: true });
-        return;
-      }
-    }
 
     let onlineUsers = 0;
     for (const set of roomClients.values()) {
@@ -197,6 +229,7 @@ export function createApp(dbPath?: string) {
       });
 
       db.recordStat(kind === "secret" ? "secrets_created" : "rooms_created");
+      trackRoomIp(created.id, getClientIp(req));
 
       res.status(201).json({
         id: created.id,
@@ -243,7 +276,106 @@ export function createApp(dbPath?: string) {
     }
 
     db.recordStat("rooms_unlocked");
+    trackRoomIp(roomId, getClientIp(req));
     res.json(result);
+  });
+
+  app.post("/api/rooms/:id/report", (req, res) => {
+    const ip = getClientIp(req);
+    const roomId = req.params.id;
+    if (isRateLimited(`report:${ip}`, 10, 3600_000)) {
+      res.status(429).json({ error: "Has enviado demasiados reportes." });
+      return;
+    }
+
+    const reason = typeof req.body?.reason === "string" ? req.body.reason.trim().slice(0, 300) : "";
+    if (!reason) {
+      res.status(400).json({ error: "Indica el motivo del reporte." });
+      return;
+    }
+
+    let evidenceJson: string | null = null;
+    if (Array.isArray(req.body?.evidence)) {
+      const sanitized = req.body.evidence.slice(-25).map((item: Record<string, unknown>) => ({
+        sender: typeof item.sender === "string" ? item.sender.slice(0, 40) : "Anónimo",
+        text: typeof item.text === "string" ? item.text.slice(0, 500) : "",
+        msgType: typeof item.msgType === "string" ? item.msgType : "text",
+        createdAt: Number(item.createdAt) || Date.now(),
+      }));
+      evidenceJson = JSON.stringify(sanitized);
+    }
+
+    const ipsInRoom = Array.from(roomIps.get(roomId) || []);
+    db.createReport({
+      id: crypto.randomUUID(),
+      roomId,
+      reason,
+      evidenceJson,
+      reporterIp: ip,
+      roomIps: ipsInRoom,
+    });
+
+    res.status(201).json({ reported: true });
+  });
+
+  // --- Admin Moderation Endpoints ---
+
+  app.get("/api/admin/moderation", (req, res) => {
+    if (!checkAdminAuth(req, res)) return;
+    res.json({
+      reports: db.listReports(),
+      bannedIps: db.listBannedIps(),
+    });
+  });
+
+  app.post("/api/admin/ban", (req, res) => {
+    if (!checkAdminAuth(req, res)) return;
+    const ip = typeof req.body?.ip === "string" ? req.body.ip.trim() : "";
+    const reason =
+      typeof req.body?.reason === "string" && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 200)
+        : "Bloqueado por moderación";
+    const hours = req.body?.hours ? Number(req.body.hours) : null;
+    if (!ip) {
+      res.status(400).json({ error: "Falta la IP a bloquear." });
+      return;
+    }
+    db.banIp(ip, reason, hours);
+    res.json({ banned: true, ip });
+  });
+
+  app.delete("/api/admin/ban", (req, res) => {
+    if (!checkAdminAuth(req, res)) return;
+    const ip = typeof req.body?.ip === "string" ? req.body.ip.trim() : "";
+    if (!ip) {
+      res.status(400).json({ error: "Falta la IP a desbloquear." });
+      return;
+    }
+    db.unbanIp(ip);
+    res.json({ unbanned: true, ip });
+  });
+
+  app.delete("/api/admin/rooms/:id", (req, res) => {
+    if (!checkAdminAuth(req, res)) return;
+    const roomId = req.params.id;
+    db.deleteRoom(roomId);
+    broadcastToRoom(roomId, {
+      type: "burned",
+      reason: "Esta sala fue cerrada por moderación.",
+    });
+    const clients = roomClients.get(roomId);
+    if (clients) {
+      for (const c of clients) c.close(4000, "Closed by moderation");
+      roomClients.delete(roomId);
+    }
+    roomIps.delete(roomId);
+    res.json({ deleted: true });
+  });
+
+  app.post("/api/admin/reports/:id/resolve", (req, res) => {
+    if (!checkAdminAuth(req, res)) return;
+    db.resolveReport(req.params.id);
+    res.json({ resolved: true });
   });
 
   app.delete("/api/rooms/:id", (req, res) => {
@@ -276,6 +408,11 @@ export function createApp(dbPath?: string) {
   // --- WebSocket handling ---
 
   wss.on("connection", (ws, req) => {
+    const clientIp = getClientIp(req);
+    if (db.isIpBanned(clientIp)) {
+      ws.close(4003, "Banned");
+      return;
+    }
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     const roomId = url.searchParams.get("roomId") || "";
     let authenticated = false;
@@ -297,6 +434,7 @@ export function createApp(dbPath?: string) {
           if (db.verifyRoomAuth(roomId, msg.authVerifier)) {
             authenticated = true;
             clearTimeout(authTimeout);
+            trackRoomIp(roomId, clientIp);
             if (!roomClients.has(roomId)) roomClients.set(roomId, new Set());
             roomClients.get(roomId)!.add(ws);
             ws.send(JSON.stringify({ type: "authed" }));

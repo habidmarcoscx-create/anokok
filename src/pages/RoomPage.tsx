@@ -4,6 +4,7 @@ import {
   Copy,
   Dices,
   Download,
+  Flag,
   Flame,
   Lock,
   Paperclip,
@@ -88,6 +89,11 @@ export function RoomPage({
   const [peerTyping, setPeerTyping] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState(false);
+  const [showReportModal, setShowReportModal] = useState(false);
+  const [reportReason, setReportReason] = useState("Acoso o intimidación");
+  const [includeEvidence, setIncludeEvidence] = useState(true);
+  const [reportSending, setReportSending] = useState(false);
+  const [reportSent, setReportSent] = useState(false);
 
   const encKeyRef = useRef<CryptoKey | null>(null);
   const authVerifierRef = useRef<string>("");
@@ -358,6 +364,41 @@ export function RoomPage({
     setTimeout(() => setCopiedLink(false), 2000);
   }
 
+  async function handleSubmitReport(e: React.FormEvent) {
+    e.preventDefault();
+    if (!reportReason.trim()) return;
+    setReportSending(true);
+    try {
+      const evidence = includeEvidence
+        ? messages.slice(-20).map((m) => ({
+            sender: m.sender,
+            text: m.msgType === "file" ? `[Archivo: ${m.text}]` : m.text,
+            msgType: m.msgType,
+            createdAt: m.createdAt,
+          }))
+        : undefined;
+
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/report`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: reportReason.trim(), evidence }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || "No se pudo enviar el reporte");
+      }
+      setReportSent(true);
+      setTimeout(() => {
+        setShowReportModal(false);
+        setReportSent(false);
+      }, 1500);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Error al reportar");
+    } finally {
+      setReportSending(false);
+    }
+  }
+
   // --- S05: Loading / Expired ---
   if (phase === "loading") {
     return (
@@ -534,6 +575,16 @@ export function RoomPage({
             {copiedLink ? <Check className="h-3.5 w-3.5 text-[var(--success)]" /> : <Copy className="h-3.5 w-3.5" />}
             {copiedLink ? "Enlace copiado" : "Invitar"}
           </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onClick={() => setShowReportModal(true)}
+            title="Reportar abuso o contenido indebido al administrador"
+          >
+            <Flag className="h-3.5 w-3.5 text-[var(--warning)]" />
+            <span className="hidden sm:inline">Reportar</span>
+          </Button>
           {creatorToken && (
             <Button
               type="button"
@@ -645,6 +696,75 @@ export function RoomPage({
           <span className="hidden sm:inline">Enviar</span>
         </Button>
       </form>
+
+      {/* Report Modal */}
+      {showReportModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-md rounded-[16px] border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[0_16px_40px_rgba(0,0,0,.45)]">
+            <div className="mb-3 flex items-center gap-2">
+              <Flag className="h-5 w-5 text-[var(--warning)]" />
+              <h2 className="text-base font-bold">Reportar abuso al administrador</h2>
+            </div>
+            <p className="mb-4 text-xs text-[var(--text-muted)]">
+              Si alguien te intimida o envía contenido inapropiado, envía este reporte para que el
+              administrador cierre la sala o bloquee al infractor.
+            </p>
+            {reportSent ? (
+              <div className="rounded-[10px] border border-emerald-500/30 bg-emerald-500/10 p-4 text-center text-sm text-[var(--success)]">
+                Reporte enviado. El administrador lo revisará.
+              </div>
+            ) : (
+              <form onSubmit={handleSubmitReport} className="flex flex-col gap-3">
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="report-reason" className="text-xs font-medium">
+                    Motivo
+                  </label>
+                  <select
+                    id="report-reason"
+                    value={reportReason}
+                    onChange={(e) => setReportReason(e.target.value)}
+                    className="h-10 rounded-[10px] border border-[var(--border-input)] bg-[var(--bg)] px-3 text-sm text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
+                  >
+                    <option value="Acoso o intimidación">Acoso o intimidación</option>
+                    <option value="Fotos o contenido inapropiado">
+                      Fotos o contenido inapropiado
+                    </option>
+                    <option value="Spam o estafa">Spam o estafa</option>
+                    <option value="Otro motivo grave">Otro motivo grave</option>
+                  </select>
+                </div>
+
+                <label className="flex items-start gap-2 text-xs text-[var(--text-muted)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeEvidence}
+                    onChange={(e) => setIncludeEvidence(e.target.checked)}
+                    className="mt-0.5 accent-[var(--accent)]"
+                  />
+                  <span>
+                    Adjuntar los últimos mensajes descifrados como evidencia (solo visible para el
+                    administrador en este reporte).
+                  </span>
+                </label>
+
+                <div className="mt-2 flex justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setShowReportModal(false)}
+                  >
+                    Cancelar
+                  </Button>
+                  <Button type="submit" variant="danger" size="sm" loading={reportSending}>
+                    Enviar reporte
+                  </Button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
