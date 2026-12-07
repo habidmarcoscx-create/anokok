@@ -1,0 +1,650 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Check,
+  Copy,
+  Dices,
+  Download,
+  Flame,
+  Lock,
+  Paperclip,
+  Send,
+  ShieldCheck,
+  Trash2,
+  Users,
+  Wifi,
+  WifiOff,
+} from "lucide-react";
+import { Badge, Button, Input, PasswordInput } from "../components/ui";
+import {
+  burnRoomApi,
+  getRoomMetaApi,
+  unlockRoomApi,
+  type EncryptedMessageRow,
+  type MessageType,
+  type RoomMeta,
+} from "../lib/api";
+import {
+  decodeFileDataUrl,
+  decryptText,
+  deriveRoomSecrets,
+  encryptFilePayload,
+  encryptText,
+  randomNickname,
+  type EncryptedFilePayload,
+} from "../lib/crypto";
+
+interface DecryptedMessage {
+  id: string;
+  msgType: MessageType;
+  sender: string;
+  text: string;
+  file?: EncryptedFilePayload & { objectUrl: string };
+  createdAt: number;
+  isOwn: boolean;
+}
+
+function formatRemaining(expiresAt: number, now: number): string {
+  const diff = Math.max(0, expiresAt - now);
+  const mins = Math.floor(diff / 60_000);
+  const secs = Math.floor((diff % 60_000) / 1000);
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `${hrs}h ${remMins}m`;
+  }
+  return `${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
+export function RoomPage({
+  roomId,
+  prefillPassword,
+  onGoHome,
+}: {
+  roomId: string;
+  prefillPassword?: string;
+  onGoHome: () => void;
+}) {
+  const [meta, setMeta] = useState<RoomMeta | null>(null);
+  const [phase, setPhase] = useState<"loading" | "locked" | "chat" | "secret" | "expired">(
+    "loading"
+  );
+  const [password, setPassword] = useState(prefillPassword || "");
+  const [nickname, setNickname] = useState(() => randomNickname());
+  const [unlockError, setUnlockError] = useState("");
+  const [unlocking, setUnlocking] = useState(false);
+
+  // Active unlocked state
+  const [roomTitle, setRoomTitle] = useState<string>("");
+  const [expiresAt, setExpiresAt] = useState<number>(0);
+  const [now, setNow] = useState(() => Date.now());
+  const [burnedAfterRead, setBurnedAfterRead] = useState(false);
+  const [burnedReason, setBurnedReason] = useState("");
+
+  // Chat state
+  const [messages, setMessages] = useState<DecryptedMessage[]>([]);
+  const [draft, setDraft] = useState("");
+  const [wsConnected, setWsConnected] = useState(false);
+  const [onlineCount, setOnlineCount] = useState(1);
+  const [peerTyping, setPeerTyping] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedSecret, setCopiedSecret] = useState(false);
+
+  const encKeyRef = useRef<CryptoKey | null>(null);
+  const authVerifierRef = useRef<string>("");
+  const wsRef = useRef<WebSocket | null>(null);
+  const clientIdRef = useRef<string>(crypto.randomUUID());
+  const ownMsgIdsRef = useRef<Set<string>>(new Set());
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const typingTimerRef = useRef<number | null>(null);
+
+  const creatorToken = useMemo(
+    () => sessionStorage.getItem(`creator:${roomId}`) || "",
+    [roomId]
+  );
+
+  // Countdown tick
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  // Fetch room metadata on mount
+  useEffect(() => {
+    let active = true;
+    setPhase("loading");
+    getRoomMetaApi(roomId)
+      .then((data) => {
+        if (!active) return;
+        if (!data) {
+          setPhase("expired");
+        } else {
+          setMeta(data);
+          setExpiresAt(data.expiresAt);
+          setPhase("locked");
+        }
+      })
+      .catch(() => {
+        if (active) setPhase("expired");
+      });
+    return () => {
+      active = false;
+    };
+  }, [roomId]);
+
+  // Auto-scroll chat
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length, peerTyping]);
+
+  // Cleanup WebSocket on unmount
+  useEffect(() => {
+    return () => {
+      wsRef.current?.close();
+    };
+  }, []);
+
+  async function decryptRow(
+    key: CryptoKey,
+    row: EncryptedMessageRow,
+    currentNick: string
+  ): Promise<DecryptedMessage> {
+    let sender = "Anónimo";
+    if (row.sender_cipher && row.sender_iv) {
+      try {
+        sender = await decryptText(key, row.sender_cipher, row.sender_iv);
+      } catch {
+        sender = "Anónimo";
+      }
+    }
+
+    const rawText = await decryptText(key, row.ciphertext, row.iv);
+    if (row.msg_type === "file") {
+      const parsed = JSON.parse(rawText) as EncryptedFilePayload;
+      const objectUrl = decodeFileDataUrl(parsed);
+      return {
+        id: row.id,
+        msgType: "file",
+        sender,
+        text: parsed.name,
+        file: { ...parsed, objectUrl },
+        createdAt: row.created_at,
+        isOwn: ownMsgIdsRef.current.has(row.id) || sender === currentNick,
+      };
+    }
+
+    return {
+      id: row.id,
+      msgType: row.msg_type,
+      sender,
+      text: rawText,
+      createdAt: row.created_at,
+      isOwn: ownMsgIdsRef.current.has(row.id) || sender === currentNick,
+    };
+  }
+
+  function connectWebSocket(key: CryptoKey, authVerifier: string, currentNick: string) {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws?roomId=${encodeURIComponent(roomId)}`);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ type: "auth", authVerifier }));
+    };
+
+    ws.onmessage = async (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        if (data.type === "authed") {
+          setWsConnected(true);
+        } else if (data.type === "presence") {
+          setOnlineCount(Number(data.onlineCount) || 1);
+        } else if (data.type === "typing") {
+          if (data.clientId !== clientIdRef.current) {
+            setPeerTyping(Boolean(data.isTyping));
+          }
+        } else if (data.type === "message" && data.message) {
+          const dec = await decryptRow(key, data.message, currentNick);
+          setMessages((prev) =>
+            prev.some((m) => m.id === dec.id) ? prev : [...prev, dec]
+          );
+          setPeerTyping(false);
+        } else if (data.type === "burned") {
+          setBurnedReason(data.reason || "La sala fue destruida.");
+          setPhase("expired");
+          ws.close();
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+
+    ws.onclose = () => {
+      setWsConnected(false);
+    };
+  }
+
+  async function handleUnlock(e: React.FormEvent) {
+    e.preventDefault();
+    if (!meta) return;
+    setUnlockError("");
+
+    const nick = nickname.trim() || randomNickname();
+    setNickname(nick);
+
+    if (!password) {
+      setUnlockError("Ingresa la contraseña de la sala.");
+      return;
+    }
+
+    setUnlocking(true);
+    try {
+      const { encryptionKey, authVerifier } = await deriveRoomSecrets(password, meta.salt);
+      const res = await unlockRoomApi(roomId, authVerifier);
+
+      encKeyRef.current = encryptionKey;
+      authVerifierRef.current = authVerifier;
+      setExpiresAt(res.room.expiresAt);
+      setBurnedAfterRead(res.burnedAfterRead);
+
+      if (res.room.encryptedTitle && res.room.titleIv) {
+        try {
+          setRoomTitle(await decryptText(encryptionKey, res.room.encryptedTitle, res.room.titleIv));
+        } catch {
+          setRoomTitle("");
+        }
+      }
+
+      const decrypted = await Promise.all(
+        res.messages.map((m) => decryptRow(encryptionKey, m, nick))
+      );
+      setMessages(decrypted);
+
+      if (res.room.kind === "secret") {
+        setPhase("secret");
+      } else {
+        setPhase("chat");
+        connectWebSocket(encryptionKey, authVerifier, nick);
+      }
+    } catch (err) {
+      setUnlockError(err instanceof Error ? err.message : "No se pudo abrir la sala.");
+    } finally {
+      setUnlocking(false);
+    }
+  }
+
+  async function handleSendText(e: React.FormEvent) {
+    e.preventDefault();
+    const key = encKeyRef.current;
+    const ws = wsRef.current;
+    const text = draft.trim();
+    if (!key || !ws || ws.readyState !== WebSocket.OPEN || !text) return;
+
+    setDraft("");
+    ws.send(JSON.stringify({ type: "typing", clientId: clientIdRef.current, isTyping: false }));
+
+    const encBody = await encryptText(key, text);
+    const encSender = await encryptText(key, nickname);
+
+    ws.send(
+      JSON.stringify({
+        type: "message",
+        msgType: "text",
+        ciphertext: encBody.ciphertext,
+        iv: encBody.iv,
+        senderCipher: encSender.ciphertext,
+        senderIv: encSender.iv,
+      })
+    );
+  }
+
+  async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > 1.5 * 1024 * 1024) {
+      alert("El archivo supera el límite de 1.5 MB.");
+      return;
+    }
+
+    const key = encKeyRef.current;
+    const ws = wsRef.current;
+    if (!key || !ws || ws.readyState !== WebSocket.OPEN) return;
+
+    const encFile = await encryptFilePayload(key, file);
+    const encSender = await encryptText(key, nickname);
+
+    ws.send(
+      JSON.stringify({
+        type: "message",
+        msgType: "file",
+        ciphertext: encFile.ciphertext,
+        iv: encFile.iv,
+        senderCipher: encSender.ciphertext,
+        senderIv: encSender.iv,
+      })
+    );
+  }
+
+  function handleDraftChange(val: string) {
+    setDraft(val);
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: "typing", clientId: clientIdRef.current, isTyping: true }));
+    if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current);
+    typingTimerRef.current = window.setTimeout(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({ type: "typing", clientId: clientIdRef.current, isTyping: false })
+        );
+      }
+    }, 1500);
+  }
+
+  async function handleBurnRoom() {
+    if (!creatorToken) return;
+    try {
+      await burnRoomApi(roomId, creatorToken);
+      setBurnedReason("Destruiste la sala permanentemente.");
+      setPhase("expired");
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "No se pudo destruir la sala.");
+    }
+  }
+
+  async function handleCopyInvite() {
+    await navigator.clipboard.writeText(window.location.href);
+    setCopiedLink(true);
+    setTimeout(() => setCopiedLink(false), 2000);
+  }
+
+  // --- S05: Loading / Expired ---
+  if (phase === "loading") {
+    return (
+      <div className="mx-auto mt-12 w-full max-w-md rounded-[16px] border border-[var(--border)] bg-[var(--surface)] p-8 text-center">
+        <div className="mx-auto h-7 w-7 animate-spin rounded-full border-2 border-[var(--accent)] border-t-transparent" />
+        <p className="mt-3 text-sm text-[var(--text-muted)]">Verificando sala cifrada...</p>
+      </div>
+    );
+  }
+
+  if (phase === "expired") {
+    return (
+      <div className="mx-auto mt-8 flex w-full max-w-md flex-col items-center gap-4 rounded-[16px] border border-[var(--border)] bg-[var(--surface)] p-8 text-center">
+        <div className="flex h-12 w-12 items-center justify-center rounded-full bg-red-500/10 text-[var(--danger)]">
+          <Flame className="h-6 w-6" />
+        </div>
+        <h1 className="text-xl font-bold">Sala no disponible</h1>
+        <p className="text-sm text-[var(--text-muted)]">
+          {burnedReason ||
+            "Esta sala o mensaje secreto ha expirado, alcanzó su límite de lecturas o fue eliminado."}
+        </p>
+        <Button onClick={onGoHome} className="mt-2">
+          Crear nueva sala segura
+        </Button>
+      </div>
+    );
+  }
+
+  // --- S03: Unlock ---
+  if (phase === "locked" && meta) {
+    return (
+      <div className="mx-auto flex w-full max-w-md flex-col gap-5">
+        <div className="rounded-[16px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[0_8px_24px_rgba(0,0,0,.25)]">
+          <div className="mb-4 flex items-center justify-between">
+            <Badge tone="accent">
+              <Lock className="h-3 w-3" />
+              {meta.kind === "chat" ? "Sala Cifrada" : "Mensaje Secreto"}
+            </Badge>
+            <Badge tone="neutral">Expira en {formatRemaining(meta.expiresAt, now)}</Badge>
+          </div>
+
+          <h1 className="text-xl font-bold">
+            {meta.kind === "chat" ? "Desbloquear sala de chat" : "Desbloquear mensaje secreto"}
+          </h1>
+          <p className="mt-1 text-sm text-[var(--text-muted)]">
+            Ingresa la contraseña para descifrar el contenido en tu navegador.
+          </p>
+
+          <form onSubmit={handleUnlock} className="mt-5 flex flex-col gap-4">
+            <PasswordInput
+              label="Contraseña de la sala"
+              placeholder="••••••••"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              autoFocus
+            />
+
+            {meta.kind === "chat" && (
+              <div className="flex items-end gap-2">
+                <div className="flex-1">
+                  <Input
+                    label="Tu apodo anónimo"
+                    value={nickname}
+                    onChange={(e) => setNickname(e.target.value)}
+                    maxLength={28}
+                  />
+                </div>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  className="h-11 px-3"
+                  title="Generar apodo aleatorio"
+                  onClick={() => setNickname(randomNickname())}
+                >
+                  <Dices className="h-4 w-4" />
+                </Button>
+              </div>
+            )}
+
+            {unlockError && (
+              <div
+                role="alert"
+                className="rounded-[10px] border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-sm text-[var(--danger)]"
+              >
+                {unlockError}
+              </div>
+            )}
+
+            <Button type="submit" size="lg" loading={unlocking} className="w-full">
+              {meta.kind === "chat" ? "Entrar a la sala" : "Ver mensaje secreto"}
+            </Button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  // --- S04 (Secret): One-time Secret Message Reveal ---
+  if (phase === "secret") {
+    const secretText = messages[0]?.text || "";
+    return (
+      <div className="mx-auto flex w-full max-w-xl flex-col gap-4">
+        <div className="rounded-[16px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[0_8px_24px_rgba(0,0,0,.25)]">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <Badge tone="accent">
+              <ShieldCheck className="h-3.5 w-3.5" />
+              Descifrado en tu navegador
+            </Badge>
+            {burnedAfterRead && (
+              <Badge tone="danger">
+                <Flame className="h-3.5 w-3.5" />
+                Destruido del servidor tras leerse
+              </Badge>
+            )}
+          </div>
+
+          <h1 className="text-lg font-bold">Mensaje secreto</h1>
+          <pre className="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-[12px] border border-[var(--border)] bg-[var(--bg)] p-4 font-sans text-sm leading-relaxed text-[var(--text)]">
+            {secretText}
+          </pre>
+
+          <div className="mt-4 flex flex-wrap gap-2.5">
+            <Button
+              variant="secondary"
+              onClick={async () => {
+                await navigator.clipboard.writeText(secretText);
+                setCopiedSecret(true);
+                setTimeout(() => setCopiedSecret(false), 2000);
+              }}
+            >
+              {copiedSecret ? <Check className="h-4 w-4 text-[var(--success)]" /> : <Copy className="h-4 w-4" />}
+              {copiedSecret ? "Copiado" : "Copiar texto"}
+            </Button>
+            <Button onClick={onGoHome}>Crear otro mensaje o sala</Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // --- S04 (Chat): Real-Time Encrypted Chat ---
+  return (
+    <div className="mx-auto flex h-[calc(100vh-8.5rem)] min-h-[480px] w-full max-w-3xl flex-col overflow-hidden rounded-[16px] border border-[var(--border)] bg-[var(--surface)] shadow-[0_8px_24px_rgba(0,0,0,.25)]">
+      {/* Chat Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface-elevated)] px-4 py-3">
+        <div className="flex items-center gap-2.5">
+          <ShieldCheck className="h-5 w-5 text-[var(--accent)]" />
+          <div>
+            <h1 className="text-sm font-bold leading-tight">
+              {roomTitle || `Sala #${roomId}`}
+            </h1>
+            <div className="mt-0.5 flex items-center gap-2 text-xs text-[var(--text-muted)]">
+              <span className="inline-flex items-center gap-1">
+                {wsConnected ? (
+                  <Wifi className="h-3 w-3 text-[var(--success)]" />
+                ) : (
+                  <WifiOff className="h-3 w-3 text-[var(--danger)]" />
+                )}
+                {wsConnected ? "En línea" : "Reconectando..."}
+              </span>
+              <span>·</span>
+              <span className="inline-flex items-center gap-1">
+                <Users className="h-3 w-3" />
+                {onlineCount}
+              </span>
+              <span>·</span>
+              <span>Expira en {formatRemaining(expiresAt, now)}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <Button type="button" size="sm" variant="secondary" onClick={handleCopyInvite}>
+            {copiedLink ? <Check className="h-3.5 w-3.5 text-[var(--success)]" /> : <Copy className="h-3.5 w-3.5" />}
+            {copiedLink ? "Enlace copiado" : "Invitar"}
+          </Button>
+          {creatorToken && (
+            <Button
+              type="button"
+              size="sm"
+              variant="danger"
+              onClick={handleBurnRoom}
+              title="Destruir sala y mensajes para todos"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Destruir
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Messages Area */}
+      <div className="flex-1 overflow-y-auto p-4 space-y-3">
+        {messages.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center text-center text-sm text-[var(--text-muted)]">
+            <Lock className="mb-2 h-6 w-6 text-[var(--accent)]/70" />
+            <p className="font-medium text-[var(--text)]">Canal cifrado listo</p>
+            <p className="mt-1 max-w-xs text-xs">
+              Envía el primer mensaje. Nadie fuera de esta sala puede leer esta conversación.
+            </p>
+          </div>
+        ) : (
+          messages.map((m) => (
+            <div
+              key={m.id}
+              className={`flex flex-col ${m.isOwn ? "items-end" : "items-start"}`}
+            >
+              <span className="mb-1 px-1 text-[11px] font-medium text-[var(--text-muted)]">
+                {m.sender} ·{" "}
+                {new Date(m.createdAt).toLocaleTimeString("es-ES", {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                })}
+              </span>
+              <div
+                className={`max-w-[82%] rounded-[14px] px-3.5 py-2.5 text-sm leading-relaxed ${
+                  m.isOwn
+                    ? "bg-[var(--accent)] text-[var(--on-accent)] font-medium"
+                    : "border border-[var(--border)] bg-[var(--bg)] text-[var(--text)]"
+                }`}
+              >
+                {m.msgType === "file" && m.file ? (
+                  <div className="flex flex-col gap-2">
+                    {m.file.mime.startsWith("image/") && (
+                      <img
+                        src={m.file.objectUrl}
+                        alt={m.file.name}
+                        className="max-h-56 rounded-lg object-contain"
+                      />
+                    )}
+                    <a
+                      href={m.file.objectUrl}
+                      download={m.file.name}
+                      className="inline-flex items-center gap-1.5 underline"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {m.file.name} ({Math.ceil(m.file.size / 1024)} KB)
+                    </a>
+                  </div>
+                ) : (
+                  <p className="whitespace-pre-wrap break-words">{m.text}</p>
+                )}
+              </div>
+            </div>
+          ))
+        )}
+        {peerTyping && (
+          <div className="text-xs italic text-[var(--text-muted)]">
+            Alguien está escribiendo...
+          </div>
+        )}
+        <div ref={messagesEndRef} />
+      </div>
+
+      {/* Composer */}
+      <form
+        onSubmit={handleSendText}
+        className="flex items-center gap-2 border-t border-[var(--border)] bg-[var(--surface-elevated)] p-3"
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          className="hidden"
+          onChange={handleFileSelect}
+        />
+        <Button
+          type="button"
+          variant="ghost"
+          size="md"
+          title="Adjuntar archivo o imagen cifrada (máx. 1.5 MB)"
+          onClick={() => fileInputRef.current?.click()}
+          className="px-2.5"
+        >
+          <Paperclip className="h-4 w-4" />
+        </Button>
+        <input
+          type="text"
+          value={draft}
+          onChange={(e) => handleDraftChange(e.target.value)}
+          placeholder={`Escribe como ${nickname}...`}
+          className="h-10 flex-1 rounded-[10px] border border-[var(--border-input)] bg-[var(--bg)] px-3.5 text-sm text-[var(--text)] placeholder:text-[var(--text-muted)]/60 focus:border-[var(--accent)] focus:outline-none"
+        />
+        <Button type="submit" size="md" disabled={!draft.trim() || !wsConnected}>
+          <Send className="h-4 w-4" />
+          <span className="hidden sm:inline">Enviar</span>
+        </Button>
+      </form>
+    </div>
+  );
+}

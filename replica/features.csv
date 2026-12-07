@@ -1,0 +1,19 @@
+feature,area,priority,original,clone,notes
+Create anonymous chat room without sign-up,onboarding,must,yes,yes,Zero accounts or phone numbers
+Password-protect room access,security,must,yes,yes,PBKDF2 512-bit split verifier
+Browser-side E2EE (encrypt before sending),security,must,yes,yes,Web Crypto AES-GCM-256
+Join room with custom or random nickname,chat,must,yes,yes,Dice button for random alias
+Shareable room invite link with one-click copy,sharing,must,yes,yes,Plus QR code generator
+Real-time encrypted messaging,chat,must,yes,yes,Native WebSockets (/ws)
+Room expiration by time (auto-destruct),lifecycle,must,yes,yes,15m / 1h / 6h / 24h / 7d + 60s cleanup
+Unlimited messages per room (beat Free 50-msg cap),chat,must,paid,yes,No message cap
+View/open limit per room,lifecycle,should,yes,yes,Max views + burn-after-reading secret mode
+Delete/burn room immediately by creator,lifecycle,should,yes,yes,Creator token in sessionStorage
+Typing indicator and live online participant count,chat,should,unknown,yes,Ephemeral WS presence + typing
+Encrypted image/file sharing in chat,media,should,paid,yes,Encrypted in browser up to 1.5 MB
+Custom room URL slug,sharing,should,paid,yes,Optional /r/custom-slug
+Stickers / reactions in chat,chat,could,paid,no,Can be added later
+Markdown / code block formatting in messages,chat,could,no,no,Can be added later
+Self-destructing individual messages (TTL),security,could,no,no,Room-level burn and TTL implemented
+PWA / installable mobile-friendly UI,platform,could,no,partial,Responsive mobile-first UI
+Other 10 LOCK.PUB tools (links/polls/whiteboard/etc),platform,could,yes,skip,Out of scope for the anonymous chat slice
