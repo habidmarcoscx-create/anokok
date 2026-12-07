@@ -31,6 +31,22 @@ export interface MessageRow {
   created_at: number;
 }
 
+export type StatMetric =
+  | "page_views"
+  | "rooms_created"
+  | "secrets_created"
+  | "rooms_unlocked"
+  | "messages_sent";
+
+export interface DailyStatRow {
+  day: string;
+  page_views: number;
+  rooms_created: number;
+  secrets_created: number;
+  rooms_unlocked: number;
+  messages_sent: number;
+}
+
 export function sha256Hex(value: string): string {
   return crypto.createHash("sha256").update(value, "utf8").digest("hex");
 }
@@ -92,6 +108,15 @@ export class ChatDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_messages_room_created ON messages (room_id, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS daily_stats (
+        day TEXT PRIMARY KEY,
+        page_views INTEGER NOT NULL DEFAULT 0,
+        rooms_created INTEGER NOT NULL DEFAULT 0,
+        secrets_created INTEGER NOT NULL DEFAULT 0,
+        rooms_unlocked INTEGER NOT NULL DEFAULT 0,
+        messages_sent INTEGER NOT NULL DEFAULT 0
+      );
     `);
   }
 
@@ -373,6 +398,61 @@ export class ChatDatabase {
       .prepare("SELECT COUNT(*) as cnt FROM rooms WHERE expires_at > ?")
       .get(now) as { cnt: number };
     return row.cnt;
+  }
+
+  recordStat(metric: StatMetric): void {
+    const day = new Date().toISOString().slice(0, 10);
+    const allowed: Record<StatMetric, string> = {
+      page_views: "page_views",
+      rooms_created: "rooms_created",
+      secrets_created: "secrets_created",
+      rooms_unlocked: "rooms_unlocked",
+      messages_sent: "messages_sent",
+    };
+    const col = allowed[metric];
+    this.db
+      .prepare(
+        `INSERT INTO daily_stats (day, ${col}) VALUES (?, 1)
+         ON CONFLICT(day) DO UPDATE SET ${col} = ${col} + 1`
+      )
+      .run(day);
+  }
+
+  getStatsSummary(days = 30): {
+    today: DailyStatRow;
+    totals: Omit<DailyStatRow, "day">;
+    daily: DailyStatRow[];
+  } {
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const daily = this.db
+      .prepare(
+        `SELECT day, page_views, rooms_created, secrets_created, rooms_unlocked, messages_sent
+         FROM daily_stats ORDER BY day DESC LIMIT ?`
+      )
+      .all(days) as unknown as DailyStatRow[];
+
+    const todayRow = daily.find((d) => d.day === todayKey) ?? {
+      day: todayKey,
+      page_views: 0,
+      rooms_created: 0,
+      secrets_created: 0,
+      rooms_unlocked: 0,
+      messages_sent: 0,
+    };
+
+    const totals = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(page_views), 0) as page_views,
+           COALESCE(SUM(rooms_created), 0) as rooms_created,
+           COALESCE(SUM(secrets_created), 0) as secrets_created,
+           COALESCE(SUM(rooms_unlocked), 0) as rooms_unlocked,
+           COALESCE(SUM(messages_sent), 0) as messages_sent
+         FROM daily_stats`
+      )
+      .get() as Omit<DailyStatRow, "day">;
+
+    return { today: todayRow, totals, daily };
   }
 
   close(): void {

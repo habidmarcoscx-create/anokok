@@ -3,6 +3,7 @@ import { Shield } from "lucide-react";
 import { CreateRoomPage, type CreatedRoomResult } from "./pages/CreateRoomPage";
 import { RoomCreatedPage } from "./pages/RoomCreatedPage";
 import { RoomPage } from "./pages/RoomPage";
+import { StatsPage } from "./pages/StatsPage";
 
 function getRoomIdFromPath(pathname: string): string | null {
   const match = pathname.match(/^\/r\/([^/]+)$/);
@@ -23,6 +24,12 @@ export function App() {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
+  useEffect(() => {
+    if (window.location.pathname !== "/stats") {
+      fetch("/api/metrics/visit", { method: "POST" }).catch(() => {});
+    }
+  }, []);
+
   function navigate(path: string) {
     window.history.pushState({}, "", path);
     setPathname(path);
@@ -34,6 +41,7 @@ export function App() {
     navigate("/");
   }
 
+  const isStats = pathname === "/stats";
   const roomId = getRoomIdFromPath(pathname);
 
   return (
@@ -60,7 +68,9 @@ export function App() {
 
       {/* Main */}
       <main className="mx-auto flex w-full max-w-4xl flex-1 flex-col px-4 py-6 sm:py-8">
-        {roomId ? (
+        {isStats ? (
+          <StatsPage onGoHome={goHome} />
+        ) : roomId ? (
           <RoomPage
             roomId={roomId}
             prefillPassword={prefillPassword}

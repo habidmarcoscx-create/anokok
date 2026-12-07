@@ -87,6 +87,41 @@ export function createApp(dbPath?: string) {
     });
   });
 
+  app.post("/api/metrics/visit", (req, res) => {
+    const ip = req.ip || "unknown";
+    if (!isRateLimited(`visit:${ip}`, 30, 60_000)) {
+      db.recordStat("page_views");
+    }
+    res.status(204).end();
+  });
+
+  app.get("/api/stats", (req, res) => {
+    const adminKey = process.env.ADMIN_KEY || "";
+    if (adminKey) {
+      const provided = req.header("x-admin-key") || "";
+      const a = Buffer.from(adminKey, "utf8");
+      const b = Buffer.from(provided, "utf8");
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        res.status(401).json({ error: "Clave de administrador incorrecta o faltante.", keyRequired: true });
+        return;
+      }
+    }
+
+    let onlineUsers = 0;
+    for (const set of roomClients.values()) {
+      onlineUsers += set.size;
+    }
+
+    const summary = db.getStatsSummary(30);
+    res.json({
+      keyProtected: Boolean(adminKey),
+      uptimeSeconds: Math.floor(process.uptime()),
+      activeRooms: db.getActiveRoomCount(),
+      onlineUsers,
+      ...summary,
+    });
+  });
+
   app.post("/api/rooms", (req, res) => {
     const ip = req.ip || "unknown";
     if (isRateLimited(`create:${ip}`, 40, 3600_000)) {
@@ -161,6 +196,8 @@ export function createApp(dbPath?: string) {
         initialMessage,
       });
 
+      db.recordStat(kind === "secret" ? "secrets_created" : "rooms_created");
+
       res.status(201).json({
         id: created.id,
         creatorToken,
@@ -205,6 +242,7 @@ export function createApp(dbPath?: string) {
       return;
     }
 
+    db.recordStat("rooms_unlocked");
     res.json(result);
   });
 
@@ -308,6 +346,7 @@ export function createApp(dbPath?: string) {
           return;
         }
 
+        db.recordStat("messages_sent");
         broadcastToRoom(roomId, {
           type: "message",
           message: saved,
