@@ -14,11 +14,11 @@ export function createApp(dbPath?: string) {
   const db = new ChatDatabase(dbPath);
   const app = express();
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 8 * 1024 * 1024 });
+  const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 16 * 1024 * 1024 });
 
   app.disable("x-powered-by");
   app.set("trust proxy", true);
-  app.use(express.json({ limit: "3mb" }));
+  app.use(express.json({ limit: "16mb" }));
 
   function getClientIp(req: { ip?: string; headers?: http.IncomingHttpHeaders; socket?: { remoteAddress?: string } }): string {
     const fwd = req.headers?.["x-forwarded-for"];

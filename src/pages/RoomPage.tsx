@@ -491,8 +491,8 @@ export function RoomPage({
     e.target.value = "";
     if (!file) return;
 
-    if (!file.type.startsWith("image/") && file.size > 4 * 1024 * 1024) {
-      alert("El archivo supera el límite de 4 MB.");
+    if (file.size > 10 * 1024 * 1024) {
+      alert("El archivo supera el límite de 10 MB.");
       return;
     }
 
