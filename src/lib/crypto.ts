@@ -123,7 +123,9 @@ export interface EncryptedFilePayload {
 }
 
 export async function compressImageIfNeeded(file: File): Promise<File> {
-  if (!file.type.startsWith("image/") || file.type === "image/gif" || file.size <= 700 * 1024) {
+  const isImage =
+    file.type.startsWith("image/") || /\.(jpe?g|png|webp|bmp)$/i.test(file.name);
+  if (!isImage || file.type === "image/gif" || file.size <= 350 * 1024) {
     return file;
   }
   try {
@@ -141,7 +143,7 @@ export async function compressImageIfNeeded(file: File): Promise<File> {
       image.src = url;
     });
 
-    const maxDim = 1600;
+    const maxDim = 1400;
     let { width, height } = img;
     if (width > maxDim || height > maxDim) {
       const ratio = Math.min(maxDim / width, maxDim / height);
@@ -157,12 +159,12 @@ export async function compressImageIfNeeded(file: File): Promise<File> {
     ctx.drawImage(img, 0, 0, width, height);
 
     const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, "image/jpeg", 0.82)
+      canvas.toBlob(resolve, "image/jpeg", 0.8)
     );
     if (!blob || blob.size >= file.size) return file;
 
-    const newName = file.name.replace(/\.[^.]+$/, "") + ".jpg";
-    return new File([blob], newName, { type: "image/jpeg" });
+    const baseName = file.name ? file.name.replace(/\.[^.]+$/, "") : "foto";
+    return new File([blob], `${baseName}.jpg`, { type: "image/jpeg" });
   } catch {
     return file;
   }

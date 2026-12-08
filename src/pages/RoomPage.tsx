@@ -96,6 +96,7 @@ export function RoomPage({
   const [reportSending, setReportSending] = useState(false);
   const [reportSent, setReportSent] = useState(false);
   const [uploadingFile, setUploadingFile] = useState(false);
+  const [fileInputKey, setFileInputKey] = useState(0);
 
   const encKeyRef = useRef<CryptoKey | null>(null);
   const authVerifierRef = useRef<string>("");
@@ -418,7 +419,8 @@ export function RoomPage({
     senderIv: string
   ) {
     const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    // Always send files via HTTP POST so large payloads never choke or drop the WebSocket
+    if (msgType !== "file" && ws && ws.readyState === WebSocket.OPEN) {
       ws.send(
         JSON.stringify({
           type: "message",
@@ -515,6 +517,7 @@ export function RoomPage({
       alert(err instanceof Error ? err.message : "No se pudo enviar el archivo.");
     } finally {
       setUploadingFile(false);
+      setFileInputKey((k) => k + 1);
     }
   }
 
@@ -861,6 +864,7 @@ export function RoomPage({
           }`}
         >
           <input
+            key={fileInputKey}
             type="file"
             className="sr-only"
             disabled={uploadingFile}
