@@ -85,6 +85,7 @@ export function RoomPage({
   const [messages, setMessages] = useState<DecryptedMessage[]>([]);
   const [draft, setDraft] = useState("");
   const [wsConnected, setWsConnected] = useState(false);
+  const [httpSynced, setHttpSynced] = useState(true);
   const [onlineCount, setOnlineCount] = useState(1);
   const [peerTyping, setPeerTyping] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -149,6 +150,17 @@ export function RoomPage({
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, peerTyping]);
+
+  // HTTP polling fallback whenever WS is disconnected in chat mode
+  useEffect(() => {
+    if (phase !== "chat" || wsConnected) return;
+    const id = window.setInterval(() => {
+      if (encKeyRef.current && authVerifierRef.current) {
+        syncMissedMessages(encKeyRef.current, authVerifierRef.current, nicknameRef.current);
+      }
+    }, 2500);
+    return () => window.clearInterval(id);
+  }, [phase, wsConnected]);
 
   // Cleanup WebSocket & reconnect listeners on unmount
   useEffect(() => {
@@ -234,7 +246,16 @@ export function RoomPage({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ authVerifier, since: lastMsgTsRef.current }),
       });
-      if (!res.ok) return;
+      if (res.status === 404) {
+        shouldReconnectRef.current = false;
+        setPhase("expired");
+        return;
+      }
+      if (!res.ok) {
+        setHttpSynced(false);
+        return;
+      }
+      setHttpSynced(true);
       const data = await res.json();
       if (Array.isArray(data.messages) && data.messages.length > 0) {
         const decrypted = await Promise.all(
@@ -388,46 +409,81 @@ export function RoomPage({
     }
   }
 
+  async function sendEncryptedMessage(
+    key: CryptoKey,
+    msgType: MessageType,
+    ciphertext: string,
+    iv: string,
+    senderCipher: string,
+    senderIv: string
+  ) {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify({
+          type: "message",
+          msgType,
+          ciphertext,
+          iv,
+          senderCipher,
+          senderIv,
+        })
+      );
+      return;
+    }
+
+    // HTTP fallback when WebSocket is reconnecting or blocked on mobile
+    const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        authVerifier: authVerifierRef.current,
+        msgType,
+        ciphertext,
+        iv,
+        senderCipher,
+        senderIv,
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || "No se pudo enviar el mensaje.");
+    }
+    const data = await res.json();
+    if (data.message) {
+      const dec = await decryptRow(key, data.message, nicknameRef.current);
+      lastMsgTsRef.current = Math.max(lastMsgTsRef.current, dec.createdAt);
+      setMessages((prev) => (prev.some((m) => m.id === dec.id) ? prev : [...prev, dec]));
+    }
+  }
+
   async function handleSendText(e: React.FormEvent) {
     e.preventDefault();
     const key = encKeyRef.current;
-    const ws = wsRef.current;
     const text = draft.trim();
-    if (!key || !ws || ws.readyState !== WebSocket.OPEN || !text) return;
+    if (!key || !text) return;
 
     setDraft("");
-    ws.send(JSON.stringify({ type: "typing", clientId: clientIdRef.current, isTyping: false }));
-
-    const encBody = await encryptText(key, text);
-    const encSender = await encryptText(key, nickname);
-
-    ws.send(
-      JSON.stringify({
-        type: "message",
-        msgType: "text",
-        ciphertext: encBody.ciphertext,
-        iv: encBody.iv,
-        senderCipher: encSender.ciphertext,
-        senderIv: encSender.iv,
-      })
-    );
-  }
-
-  async function waitForWsOpen(timeoutMs = 5000): Promise<WebSocket | null> {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      return wsRef.current;
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "typing", clientId: clientIdRef.current, isTyping: false }));
     }
-    if (encKeyRef.current && authVerifierRef.current && (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED)) {
-      connectWebSocket(encKeyRef.current, authVerifierRef.current, nicknameRef.current);
+
+    try {
+      const encBody = await encryptText(key, text);
+      const encSender = await encryptText(key, nickname);
+      await sendEncryptedMessage(
+        key,
+        "text",
+        encBody.ciphertext,
+        encBody.iv,
+        encSender.ciphertext,
+        encSender.iv
+      );
+    } catch (err) {
+      setDraft(text);
+      alert(err instanceof Error ? err.message : "No se pudo enviar el mensaje.");
     }
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        return wsRef.current;
-      }
-      await new Promise((r) => setTimeout(r, 150));
-    }
-    return null;
   }
 
   async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
@@ -445,24 +501,15 @@ export function RoomPage({
 
     setUploadingFile(true);
     try {
-      const ws = await waitForWsOpen(6000);
-      if (!ws) {
-        alert("La sala se estaba reconectando. Intenta adjuntar de nuevo.");
-        return;
-      }
-
       const encFile = await encryptFilePayload(key, file);
       const encSender = await encryptText(key, nickname);
-
-      ws.send(
-        JSON.stringify({
-          type: "message",
-          msgType: "file",
-          ciphertext: encFile.ciphertext,
-          iv: encFile.iv,
-          senderCipher: encSender.ciphertext,
-          senderIv: encSender.iv,
-        })
+      await sendEncryptedMessage(
+        key,
+        "file",
+        encFile.ciphertext,
+        encFile.iv,
+        encSender.ciphertext,
+        encSender.iv
       );
     } catch (err) {
       alert(err instanceof Error ? err.message : "No se pudo enviar el archivo.");
@@ -691,12 +738,12 @@ export function RoomPage({
             </h1>
             <div className="mt-0.5 flex items-center gap-2 text-xs text-[var(--text-muted)]">
               <span className="inline-flex items-center gap-1">
-                {wsConnected ? (
+                {wsConnected || httpSynced ? (
                   <Wifi className="h-3 w-3 text-[var(--success)]" />
                 ) : (
                   <WifiOff className="h-3 w-3 text-[var(--danger)]" />
                 )}
-                {wsConnected ? "En línea" : "Reconectando..."}
+                {wsConnected ? "En línea" : httpSynced ? "En línea (sync)" : "Sin conexión"}
               </span>
               <span>·</span>
               <span className="inline-flex items-center gap-1">
@@ -832,7 +879,7 @@ export function RoomPage({
           placeholder={`Escribe como ${nickname}...`}
           className="h-10 flex-1 rounded-[10px] border border-[var(--border-input)] bg-[var(--bg)] px-3.5 text-sm text-[var(--text)] placeholder:text-[var(--text-muted)]/60 focus:border-[var(--accent)] focus:outline-none"
         />
-        <Button type="submit" size="md" disabled={!draft.trim() || !wsConnected}>
+        <Button type="submit" size="md" disabled={!draft.trim()}>
           <Send className="h-4 w-4" />
           <span className="hidden sm:inline">Enviar</span>
         </Button>

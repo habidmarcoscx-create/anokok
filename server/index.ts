@@ -296,6 +296,50 @@ export function createApp(dbPath?: string) {
     res.json({ messages });
   });
 
+  app.post("/api/rooms/:id/messages", (req, res) => {
+    const ip = getClientIp(req);
+    const roomId = req.params.id;
+    const authVerifier = typeof req.body?.authVerifier === "string" ? req.body.authVerifier : "";
+    if (!authVerifier || !db.verifyRoomAuth(roomId, authVerifier)) {
+      res.status(401).json({ error: "No autorizado o sala expirada." });
+      return;
+    }
+
+    const { ciphertext, iv, senderCipher, senderIv, msgType } = req.body ?? {};
+    if (
+      typeof ciphertext !== "string" ||
+      typeof iv !== "string" ||
+      typeof senderCipher !== "string" ||
+      typeof senderIv !== "string"
+    ) {
+      res.status(400).json({ error: "Mensaje cifrado inválido." });
+      return;
+    }
+
+    const validType: MessageType =
+      msgType === "file" || msgType === "system" ? msgType : "text";
+
+    const saved = db.addMessage({
+      id: crypto.randomUUID(),
+      roomId,
+      msgType: validType,
+      ciphertext,
+      iv,
+      senderCipher,
+      senderIv,
+    });
+
+    if (!saved) {
+      res.status(404).json({ error: "La sala ha expirado." });
+      return;
+    }
+
+    trackRoomIp(roomId, ip);
+    db.recordStat("messages_sent");
+    broadcastToRoom(roomId, { type: "message", message: saved });
+    res.status(201).json({ message: saved });
+  });
+
   app.post("/api/rooms/:id/report", (req, res) => {
     const ip = getClientIp(req);
     const roomId = req.params.id;
